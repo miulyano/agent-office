@@ -33,10 +33,10 @@ def iso(seconds):
     return datetime.datetime.utcfromtimestamp(seconds).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def assistant(mid, tools=(), stop='tool_use', usage=None, ts='2026-01-01T10:00:00Z'):
+def assistant(mid, tools=(), stop='tool_use', usage=None, ts='2026-01-01T10:00:00Z', model='claude-sonnet-5-5'):
     content = [{'type': 'tool_use', 'name': name, 'input': inp} for name, inp in tools]
     return line(type='assistant', timestamp=ts, cwd='/work/app', message={
-        'id': mid, 'model': 'claude-sonnet-5-5', 'stop_reason': stop, 'content': content,
+        'id': mid, 'model': model, 'stop_reason': stop, 'content': content,
         'usage': usage or {'input_tokens': 1000, 'output_tokens': 100},
     })
 
@@ -90,7 +90,34 @@ class MoneyFormatTest(unittest.TestCase):
 class CostTest(unittest.TestCase):
     def test_price_per_million_with_cache(self):
         usage = {'input_tokens': 1_000_000, 'output_tokens': 1_000_000, 'cache_read_input_tokens': 1_000_000}
-        self.assertAlmostEqual(server.message_cost('claude-sonnet-5-5', usage), 2.0 + 10.0 + 0.2)
+        self.assertAlmostEqual(server.message_cost('claude-sonnet-5-5', usage), 2.0 + 10.0 + 0.1)  # чтение кэша подешевело 7 октября 2026
+
+    def test_every_current_model_has_a_price(self):
+        usage = {'input_tokens': 10_000, 'output_tokens': 10_000, 'cache_read_input_tokens': 10_000}
+        for model, prices in {'claude-fable-5-2': (8, 40, 0.2), 'claude-opus-5-6': (4, 20, 0.2), 'claude-sonnet-5-6': (2, 10, 0.1),
+                              'gpt-6.3-astra': (8, 40, 0.4), 'gpt-6.2-astra': (8, 40, 0.4), 'gpt-6.2-sol': (2, 10, 0.1)}.items():
+            self.assertAlmostEqual(server.message_cost(model, usage), sum(prices) / 100, msg=model)
+
+    def test_dated_model_id_costs_the_same(self):
+        usage = {'input_tokens': 1000, 'output_tokens': 1000}
+        self.assertGreater(server.message_cost('claude-haiku-4-5', usage), 0)
+        self.assertEqual(server.message_cost('claude-haiku-4-5-20251001', usage), server.message_cost('claude-haiku-4-5', usage))
+
+    def test_long_prompt_costs_more_as_a_whole(self):
+        # вход считается вместе с кэшем; порог сам ещё не длинный
+        short = {'input_tokens': 10_000, 'output_tokens': 1000, 'cache_read_input_tokens': 90_000}
+        long = dict(short, cache_read_input_tokens=90_001)
+        self.assertAlmostEqual(server.message_cost('claude-haiku-5-5', short), (10_000 * 0.1 + 1000 * 0.5 + 90_000 * 0.01) / 1e6)
+        self.assertAlmostEqual(server.message_cost('claude-haiku-5-5', long), (10_000 * 0.5 + 1000 * 2.5 + 90_001 * 0.05) / 1e6)
+        gpt = {'input_tokens': 2000, 'output_tokens': 1000, 'cache_read_input_tokens': 271_000}
+        self.assertAlmostEqual(server.message_cost('gpt-6.2-sol', gpt), (2000 * 4 + 1000 * 15 + 271_000 * 0.2) / 1e6)
+        self.assertAlmostEqual(server.message_cost('claude-opus-5-6', gpt), (2000 * 4 + 1000 * 20 + 271_000 * 0.2) / 1e6)  # у Claude 1M по обычной цене
+
+    def test_fast_tier_multiplier(self):
+        usage = {'input_tokens': 1000, 'output_tokens': 1000}
+        for model, k in (('claude-opus-5-6', 2), ('gpt-6.3-astra', 2), ('gpt-5.5', 2.5)):
+            self.assertAlmostEqual(server.message_cost(model, dict(usage, speed='fast')), k * server.message_cost(model, usage), msg=model)
+        self.assertAlmostEqual(server.message_cost('gpt-6.1-sol', dict(usage, speed='ultrafast')), 6 * server.message_cost('gpt-6.1-sol', usage))
 
     def test_unknown_model_is_free(self):
         self.assertEqual(server.message_cost('other-model', {'input_tokens': 10}), 0.0)
@@ -505,6 +532,177 @@ class LedgerTest(unittest.TestCase):
         day = ledger.report()['days'][0]
         self.assertEqual((day['tokens'], day['tokParts']), (2200, [1000, 100, 0, 0]))
 
+    def unpriced(self, ledger):
+        """Сводка, посчитанная, пока модели не было в прайсе."""
+        with mock.patch.dict(server.PRICES):
+            del server.PRICES['claude-sonnet-5-5']
+            ledger.scan(self.dir.name)
+        self.assertEqual(ledger.report()['days'][0]['usd'], 0)
+        ledger.save()
+
+    def test_history_gets_its_price_when_the_model_gets_one(self):
+        usage = {'input_tokens': 10, 'output_tokens': 20, 'cache_creation': {'ephemeral_5m_input_tokens': 4000, 'ephemeral_1h_input_tokens': 5000}}
+        self.write(self.main, assistant('m1', usage=usage, ts=iso(local_day(-1) + 3600)))
+        self.unpriced(server.Ledger(self.cache))
+        self.write(self.main, assistant('m2', ts=iso(local_day(-1) + 3600)), mode='a')  # дописали, пока сервер стоял
+        for _ in range(2):  # второй запуск ничего не добавляет
+            ledger = server.Ledger(self.cache)
+            ledger.scan(self.dir.name)
+            ledger.save()
+            [day] = [d for d in ledger.report()['days'] if d['tokens']]
+            self.assertAlmostEqual(day['usd'], server.message_cost('claude-sonnet-5-5', usage) + self.usd, places=4)  # запись на час дороже: взята из журнала
+            self.assertEqual((day['tokParts'], day['sessions']), ([1010, 120, 0, 9000], 1))
+
+    def test_history_of_a_deleted_journal_gets_its_price_from_the_tokens(self):
+        gone = os.path.join(self.pdir, 'sid2.jsonl')
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.write(gone, assistant('m2', ts=iso(local_day(-1) + 3600)))
+        self.unpriced(server.Ledger(self.cache))
+        os.remove(gone)
+        for _ in range(2):
+            ledger = server.Ledger(self.cache)
+            ledger.scan(self.dir.name)
+            ledger.save()
+            day = ledger.report()['days'][0]
+            self.assertAlmostEqual(day['usd'], 2 * self.usd)
+            self.assertEqual((day['tokens'], day['sessions']), (2200, 2))
+
+    def v2(self, tokens, offset):
+        """Сводка прошлой версии: tokens ответов по 1000 + 100 токенов в одном часе."""
+        hour, n = time.strftime('%Y-%m-%dT%H', time.localtime(local_day(-1) + 3600)), tokens // 1100
+        self.write(self.cache, json.dumps({
+            'v': 2, 'files': {self.main: {'offset': offset, 'ids': [], 'days': [hour[:10]], 'main': True}},
+            'hours': {hour: {'app': {'claude-sonnet-5-5': [0.002 * n, 0.001 * n, 0, 0, tokens, 1000 * n, 100 * n, 0, 0]}}}}))
+
+    def upgraded(self):
+        ledger = server.Ledger(self.cache)
+        ledger.scan(self.dir.name)
+        ledger.save()
+        return ledger.report()['days'][0]
+
+    def test_upgrade_keeps_what_was_cut_from_a_journal(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)) + assistant('m2', ts=iso(local_day(-1) + 3600)))
+        self.v2(3300, os.path.getsize(self.main))  # третий ответ посчитан, но из журнала уже вырезан
+        for _ in range(2):
+            day = self.upgraded()
+            self.assertEqual((day['tokens'], day['tokParts']), (3300, [3000, 300, 0, 0]))
+            self.assertAlmostEqual(day['usd'], 3 * self.usd)
+
+    def test_upgrade_does_not_mix_old_prices_into_recounted_journals(self):
+        for path, mid in ((self.main, 'm1'), (self.main.replace('sid1', 'sid2'), 'm2')):
+            self.write(path, assistant(mid, ts=iso(local_day(-1) + 3600)))
+        self.v2(3300, os.path.getsize(self.main))
+        with open(self.cache) as f:
+            data = json.load(f)
+        data['files'][self.main.replace('sid1', 'sid2')] = dict(data['files'][self.main], ids=[])
+        for projects in data['hours'].values():
+            cell = projects['app']['claude-sonnet-5-5']
+            cell[:4] = [2 * n for n in cell[:4]]  # прежняя цена была вдвое выше
+        self.write(self.cache, json.dumps(data))
+        for _ in range(2):
+            day = self.upgraded()
+            self.assertEqual(day['tokens'], 3300)
+            self.assertAlmostEqual(day['usd'], 2 * self.usd + 2 * self.usd)  # два журнала по новой цене, удалённый ответ по прежней
+
+    def test_upgrade_waits_for_an_unreadable_journal(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.v2(1100, os.path.getsize(self.main))
+        os.chmod(self.main, 0)
+        if os.access(self.main, os.R_OK):
+            self.skipTest('root читает всё')
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+        os.chmod(self.main, 0o600)
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+
+    def test_upgrade_keeps_history_without_a_file_index(self):
+        self.v2(1100, 0)
+        with open(self.cache) as f:
+            data = json.load(f)
+        self.write(self.cache, json.dumps(dict(data, files={})))
+        day = self.upgraded()
+        self.assertEqual((day['tokens'], day['usd']), (1100, round(self.usd, 4)))
+
+    def test_upgrade_in_another_time_zone_does_not_count_twice(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 7200)))  # в сводке этот ответ часом раньше
+        self.v2(1100, os.path.getsize(self.main))
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+
+    def test_each_format_keeps_its_own_file(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.v2(2200, os.path.getsize(self.main))  # один ответ остался только в сводке
+        with open(self.cache) as f:
+            before = f.read()
+        self.assertEqual(self.upgraded()['tokens'], 2200)
+        with open(self.cache) as f:
+            self.assertEqual(f.read(), before)
+        # откат: прежняя версия продолжила свой файл, новая потом продолжает свой
+        self.write(self.cache, json.dumps({'v': 2, 'files': {}, 'hours': {}}))
+        self.assertEqual(self.upgraded()['tokens'], 2200)
+
+    def test_broken_stats_file_is_set_aside_and_the_older_one_is_used(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.v2(2200, os.path.getsize(self.main))
+        own = server.Ledger(self.cache).path
+        for broken in ('{"files": {', json.dumps({'v': 3, 'files': {self.main: {'ids': []}}, 'hours': {}}),
+                       json.dumps({'v': 3, 'files': {self.main: {'offset': 0, 'days': None}}, 'hours': {}}),
+                       json.dumps({'v': 3, 'files': {}, 'hours': {'2026-01-01T10': {'app': {'claude-opus-5-5': [None] * 9}}}})):
+            self.write(own, broken)
+            self.assertEqual(self.upgraded()['tokens'], 2200)
+            with open(own + '.broken') as f:
+                self.assertEqual(f.read(), broken)
+
+    def test_closed_stats_file_is_not_overwritten(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.v2(2200, os.path.getsize(self.main))
+        self.upgraded()
+        self.write(self.cache, json.dumps({'v': 2, 'files': {}, 'hours': {}}))
+        own = server.Ledger(self.cache).path
+        os.chmod(own, 0)
+        if os.access(own, os.R_OK):
+            self.skipTest('root читает всё')
+        self.assertRaises(PermissionError, self.upgraded)
+        os.chmod(own, 0o600)
+        self.assertEqual(self.upgraded()['tokens'], 2200)
+
+    def test_broken_stats_file_alone_is_counted_anew(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600)))
+        self.write(self.cache, '{"files": {')
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+
+    def test_file_record_without_days_does_not_break_the_report(self):
+        self.v2(1100, 0)
+        with open(self.cache) as f:
+            data = json.load(f)
+        self.write(self.cache, json.dumps(dict(data, files={self.main: {'offset': 5}})))
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+
+    def test_read_error_leaves_the_exact_price_for_the_next_start(self):
+        self.write(self.main, assistant('m1', ts=iso(local_day(-1) + 3600), model='claude-haiku-5-5', usage={'input_tokens': 150_000, 'output_tokens': 100}))
+        size = os.path.getsize(self.main)
+        hour = time.strftime('%Y-%m-%dT%H', time.localtime(local_day(-1) + 3600))
+        self.write(self.cache, json.dumps({'v': 3, 'files': {self.main: {'offset': size, 'ids': [], 'days': [hour[:10]], 'main': True}},
+                                           'hours': {hour: {'app': {'claude-haiku-5-5': [0, 0, 0, 0, 150_100, 150_000, 100, 0, 0]}}}}))
+        def fails(path, offset, until=None):
+            raise OSError
+            yield
+        with mock.patch.object(server, 'journal_lines', fails):
+            self.assertEqual(self.upgraded()['tokens'], 150_100)
+        day = self.upgraded()
+        self.assertEqual(day['tokens'], 150_100)
+        self.assertAlmostEqual(day['usd'], server.message_cost('claude-haiku-5-5', {'input_tokens': 150_000, 'output_tokens': 100}), places=4)
+
+    def test_deleted_history_is_not_priced_as_one_long_prompt(self):
+        usage = {'input_tokens': 60_000, 'output_tokens': 100}
+        self.write(self.main, assistant('m1', model='claude-haiku-5-5', usage=usage, ts=iso(local_day(-1) + 3600))
+                   + assistant('m2', model='claude-haiku-5-5', usage=usage, ts=iso(local_day(-1) + 3600)))
+        ledger = server.Ledger(self.cache)
+        with mock.patch.dict(server.PRICES):
+            del server.PRICES['claude-haiku-5-5']
+            ledger.scan(self.dir.name)
+        ledger.save()
+        os.remove(self.main)
+        self.assertAlmostEqual(server.Ledger(self.cache).report()['days'][0]['usd'], 2 * server.message_cost('claude-haiku-5-5', usage), places=4)
+
     def test_report_fills_quiet_days_and_rolls_24h(self):
         self.write(self.main, assistant('m1', ts=iso(local_day(-3) + 3600)) + assistant('m2', ts=iso(time.time() - 600)))
         ledger = server.Ledger(self.cache)
@@ -603,8 +801,9 @@ class CodexUsageTest(unittest.TestCase):
         self.assertEqual(self.fold(context() + usage_record()), [USAGE])
 
     def test_price_is_per_million_of_uncached_input(self):
-        usd = server.message_cost('gpt-5.6-sol', {'input_tokens': 1_000_000, 'output_tokens': 1_000_000, 'cache_read_input_tokens': 1_000_000})
-        self.assertAlmostEqual(usd, 4.0 + 20.0 + 0.4)
+        # промо-цена 4 / 20 / 0.4 кончилась; запрос короткий, чтобы не попасть под цену длинного контекста
+        usd = server.message_cost('gpt-5.6-sol', {'input_tokens': 100_000, 'output_tokens': 100_000, 'cache_read_input_tokens': 100_000})
+        self.assertAlmostEqual(usd, (5.0 + 30.0 + 0.5) / 10)
 
     def test_old_logs_count_by_growth_of_the_running_total(self):
         got = self.fold(context() + token_count(1000, 800, 100) + token_count(1000, 800, 100) + token_count(1500, 1000, 150))
@@ -618,9 +817,21 @@ class CodexUsageTest(unittest.TestCase):
         got = self.fold(context() + token_count(5000, 0, 500) + token_count(3000, 0, 300) + token_count(3100, 0, 310))
         self.assertEqual([u['input_tokens'] for u in got], [5000, 100])
 
+    def test_total_inherited_from_the_previous_review_thread_is_not_spending(self):
+        review = meta(thread='child', source={'subagent': {'other': 'guardian'}}) + context('codex-auto-review')
+        inherited = token_count(5000, 4000, 500)
+        self.assertEqual(self.fold(review + inherited + event('task_started') + usage_record() + token_count(6000, 4800, 600)), [USAGE])
+        # начала задачи в журнале может и не быть: чужой только первый итог, прирост после него свой
+        self.assertEqual(self.fold(review + inherited + token_count(6000, 4800, 600) + token_count(7000, 5600, 700)), [USAGE, USAGE])
+        # старый журнал без token_usage_record: дальше считается только прирост
+        self.assertEqual(self.fold(review + inherited + event('task_started') + token_count(6000, 4800, 600)), [USAGE])
+        # тред начат с нуля: первый итог идёт после начала задачи, и это трата
+        self.assertEqual(self.fold(review + event('task_started') + token_count(1000, 800, 100)), [USAGE])
+
     def test_fast_tier_is_kept(self):
-        got = self.fold(context() + event('thread_settings_applied', thread_settings={'service_tier': 'fast'}) + usage_record())
-        self.assertEqual(got[0]['speed'], 'fast')
+        for tier, speed in (('fast', 'fast'), ('priority', 'fast'), ('ultrafast', 'ultrafast'), ('default', None)):
+            got = self.fold(context() + event('thread_settings_applied', thread_settings={'service_tier': tier}) + usage_record())
+            self.assertEqual(got[0].get('speed'), speed)
 
     def test_model_known_before_the_first_turn(self):
         meter = {}
@@ -628,6 +839,13 @@ class CodexUsageTest(unittest.TestCase):
         for raw in (settings + token_count(10, 0, 1)).splitlines():
             server.codex_usage(meter, json.loads(raw))
         self.assertEqual(server.codex_model(meter), 'gpt-5.5')
+
+    def test_answer_names_its_own_model(self):
+        meter, answer = {}, json.loads(usage_record())
+        answer['payload']['model'] = 'gpt-6.1-terra'  # настройки треда уже другие, а ответила ещё прежняя
+        for d in (json.loads(context('gpt-6.2-sol')), answer):
+            server.codex_usage(meter, d)
+        self.assertEqual(server.codex_model(meter), 'gpt-6.1-terra')
 
     def test_review_thread_after_compaction_is_still_the_review_model(self):
         meter = {}
@@ -637,8 +855,8 @@ class CodexUsageTest(unittest.TestCase):
         self.assertEqual(server.codex_model(meter), 'codex-auto-review')
 
     def test_provider_by_model(self):
-        self.assertEqual([server.provider_of(m) for m in ('claude-opus-5-5', 'gpt-6-astra', 'codex-auto-review', 'gpt-?')],
-                         ['claude', 'codex', 'codex', 'codex'])
+        self.assertEqual([server.provider_of(m) for m in ('claude-opus-5-5', 'gpt-6-astra', 'codex-auto-review', 'gpt-?', 'o3', 'o4-mini')],
+                         ['claude', 'codex', 'codex', 'codex', 'codex', 'codex'])
 
 
 class CodexTailTest(unittest.TestCase):
@@ -1056,6 +1274,162 @@ class LedgerCodexTest(unittest.TestCase):
         days = {d['day']: d for d in self.scan().report()['days']}
         self.assertEqual(days[hour[:10]]['usd'], 1.0)
         self.assertAlmostEqual(days[server.day_of(local_day(0) * 1000)]['usd'], self.usd, delta=1e-4)  # отчёт округляет до 4 знаков
+
+    def archive(self):
+        folder = os.path.join(self.dir.name, 'archived_sessions')
+        os.makedirs(folder, exist_ok=True)
+        for path in (self.path, self.path + '.zst'):
+            if os.path.exists(path):
+                os.rename(path, os.path.join(folder, os.path.basename(path)))
+
+    def test_archived_thread_is_counted(self):
+        self.write(self.session())
+        self.archive()
+        today = self.scan().report()['days'][-1]
+        self.assertEqual((today['tokens'], today['sessions']), (1100, 1))
+
+    def test_archiving_a_thread_does_not_count_it_twice(self):
+        self.write(self.session())
+        ledger = self.scan()
+        self.write(usage_record(ts=self.at), mode='a')  # хвост дописан перед самой архивацией
+        self.zstd()
+        self.archive()
+        self.scan(ledger)
+        today = self.scan(ledger).report()['days'][-1]
+        self.assertEqual((today['tokens'], today['sessions']), (2200, 1))
+
+    def test_inherited_totals_leave_the_history_of_the_previous_version(self):
+        self.write(meta(thread='child', source={'subagent': {'other': 'guardian'}}) + context('codex-auto-review', ts=self.at)
+                   + token_count(5000, 4000, 500, ts=self.at) + event('task_started', ts=self.at) + usage_record(ts=self.at))
+        size, hour = os.path.getsize(self.path), time.strftime('%Y-%m-%dT%H', time.localtime(server.ms(self.at) / 1000))
+        rec = {'offset': size, 'ids': [], 'days': [hour[:10]], 'main': False, 'provider': 'codex', 'meter': {'records': True}, 'cwd': '/work/app'}
+        self.write(json.dumps({'v': 2, 'files': {self.path: rec}, 'limits': {'at': 'x'},
+                               'hours': {hour: {'app': {'codex-auto-review': [0, 0, 0, 0, 6600, 1200, 600, 4800, 0]}}}}), path=self.cache)
+        for archived in (False, True):  # журнал мог уехать в архив
+            if archived:
+                self.archive()
+            ledger = self.scan()
+            self.assertEqual(ledger.report()['days'][-1]['tokModels'], {'codex-auto-review': 1100})
+            self.assertEqual(ledger.rate, {'at': 'x'})
+
+    def old_stats(self, files, cells):
+        """Сводка версии 2: files — журнал: (offset, packed), cells — модель: (вход, выход, чтение кэша)."""
+        hour = time.strftime('%Y-%m-%dT%H', time.localtime(server.ms(self.at) / 1000))
+        rec = {'ids': [], 'days': [], 'main': False, 'provider': 'codex', 'meter': {'records': True}, 'cwd': '/work/app'}
+        self.write(json.dumps({'v': 2, 'files': {key: dict(rec, offset=offset, packed=packed) for key, (offset, packed) in files.items()},
+                               'hours': {hour: {'app': {m: [0, 0, 0, 0, sum(t), t[0], t[1], t[2], 0] for m, t in cells.items()}}}}), path=self.cache)
+
+    def upgraded(self):
+        ledger = self.scan()
+        ledger.save()
+        return ledger.report()['days'][-1]
+
+    def test_a_lost_journal_does_not_bring_back_wrong_counts_of_others(self):
+        answer = json.loads(usage_record(ts=self.at))
+        answer['payload']['model'] = 'gpt-6.1-terra'
+        self.write(context('gpt-6.2-sol', ts=self.at) + line(**answer))
+        gone = self.path.replace(THREAD, 'gone')
+        self.old_stats({self.path: (os.path.getsize(self.path), None), gone: (500, None)}, {'gpt-6.2-sol': (400, 200, 1600)})
+        for _ in range(2):
+            self.assertEqual(self.upgraded()['tokModels'], {'gpt-6.2-sol': 1100, 'gpt-6.1-terra': 1100})
+
+    def test_deleted_journal_of_an_unprefixed_model_keeps_its_tokens(self):
+        self.old_stats({self.path: (500, None)}, {'o3': (200, 100, 800)})
+        self.assertEqual(self.upgraded()['tokModels'], {'o3': 1100})
+
+    def long_session(self):
+        self.write(context('gpt-6.2-astra', ts=self.at) + usage_record(300_000, 0, 1000, ts=self.at))
+        size = os.path.getsize(self.path)
+        self.zstd()
+        self.old_stats({self.path: (size, os.path.getsize(self.path + '.zst'))}, {'gpt-6.2-astra': (300_000, 1000, 0)})
+        return server.message_cost('gpt-6.2-astra', {'input_tokens': 300_000, 'output_tokens': 1000})
+
+    def test_upgrade_without_zstd_gets_exact_prices_once_it_is_back(self):
+        usd = self.long_session()
+        with mock.patch.object(server, 'find_zstd', lambda: None):
+            day = self.upgraded()
+        self.assertEqual(day['tokens'], 301_000)
+        self.assertTrue(0 < day['usd'] < usd)  # пока приблизительно: что запрос был длинным, видно только в журнале
+        for _ in range(2):
+            day = self.upgraded()
+            self.assertEqual(day['tokens'], 301_000)
+            self.assertAlmostEqual(day['usd'], usd, places=4)
+
+    def test_broken_model_in_a_record_does_not_lose_the_following_answers(self):
+        records = [json.loads(usage_record(ts=self.at)) for _ in range(3)]
+        records[0]['payload']['model'] = ['gpt-5.6-sol']
+        self.write(context(ts=self.at) + line(**records[0]) + line(**records[1]) + context('gpt-6.2-sol', ts=self.at) + line(**records[2]))
+        self.old_stats({self.path: (os.path.getsize(self.path), None)}, {'gpt-5.6-sol': (400, 200, 1600), 'gpt-6.2-sol': (200, 100, 800)})
+        for _ in range(2):
+            self.assertEqual(self.upgraded()['tokModels'], {'gpt-5.6-sol': 2200, 'gpt-6.2-sol': 1100})
+
+    def test_unreadable_journal_does_not_stop_the_others(self):
+        self.write(self.session())
+        other = self.path.replace(THREAD, 'other')
+        self.write(self.session(), path=other)
+        os.chmod(other, 0)
+        if os.access(other, os.R_OK):
+            self.skipTest('root читает всё')
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+        os.chmod(other, 0o600)
+        self.assertEqual(self.upgraded()['tokens'], 2200)
+
+    def test_half_read_archive_is_read_again_after_repair(self):
+        other = self.path.replace(THREAD, 'other')
+        self.write(self.session())
+        self.write(self.session(), path=other)
+        self.zstd()
+        with open(self.path + '.zst', 'rb') as f:
+            first = f.read()
+        whole, broken = first + first, first + first[:len(first) // 2] + bytes(len(first) - len(first) // 2)
+        with open(self.path + '.zst', 'wb') as f:
+            f.write(broken)
+        self.assertEqual(self.upgraded()['tokens'], 1100)  # повреждённый архив не считается и наполовину
+        with open(self.path + '.zst', 'wb') as f:
+            f.write(whole)
+        for _ in range(2):
+            self.assertEqual(self.upgraded()['tokens'], 3300)
+
+    def test_journal_moved_during_the_upgrade_is_recounted_later(self):
+        inherited = event('token_count', ts=self.at, info={'total_token_usage': {'input_tokens': 5000, 'output_tokens': 500, 'total_tokens': 5500}})
+        self.write(meta(source={'subagent': {'other': 'guardian'}}) + inherited + usage_record(ts=self.at))
+        self.old_stats({self.path: (os.path.getsize(self.path), None)}, {'codex-auto-review': (5200, 600, 800)})
+        real, calls = os.path.getsize, []
+        def moved(path):
+            calls.append(path)
+            if calls.count(self.path) == 2:
+                raise FileNotFoundError(path)
+            return real(path)
+        with mock.patch.object(server.os.path, 'getsize', moved):
+            self.assertEqual(self.upgraded()['tokens'], 6600)
+        self.assertEqual(self.upgraded()['tokens'], 1100)
+
+    def test_any_model_from_a_codex_journal_belongs_to_codex(self):
+        for model in ('qwen3-coder', 'claude-sonnet-5-5'):
+            self.write(meta() + context(model, ts=self.at) + usage_record(ts=self.at))
+            self.write(assistant('m1', ts=self.at, model=model), path=os.path.join(self.claude, '-work-app', 'sid1.jsonl'))
+            for name in os.listdir(self.dir.name):
+                if name.startswith('stats'):
+                    os.remove(os.path.join(self.dir.name, name))
+            self.upgraded()
+            ledger = self.scan()
+            for who in ('codex', 'claude'):
+                self.assertEqual(ledger.report(provider=who)['days'][-1]['tokModels'], {model: 1100}, (who, model))
+            self.assertEqual(ledger.report()['days'][-1]['tokModels'], {model: 2200})
+        self.assertGreater(ledger.report(provider='codex')['days'][-1]['usd'], 0)
+
+    def test_upgrade_survives_a_damaged_archive(self):
+        usd, packed = self.long_session(), self.path + '.zst'
+        with open(packed, 'rb') as f:
+            good = f.read()
+        with open(packed, 'wb') as f:
+            f.write(good[:len(good) // 2])
+        self.assertEqual(self.upgraded()['tokens'], 301_000)
+        with open(packed, 'wb') as f:
+            f.write(good)
+        day = self.upgraded()
+        self.assertEqual(day['tokens'], 301_000)
+        self.assertAlmostEqual(day['usd'], usd, places=4)
 
     def test_latest_limits_survive_a_restart(self):
         old = {'limit_id': 'codex', 'plan_type': 'plus', 'primary': {'used_percent': 90.0, 'window_minutes': 300, 'resets_at': 100}}

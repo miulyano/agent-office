@@ -54,27 +54,53 @@ INTERRUPTED = '[Request interrupted'
 NOT_WORK = (INTERRUPTED, '<command-name>', '<command-message>', '<local-command-')  # за такими записями работы нет: для часов это не запрос
 CALLED_AGAIN = 'The coordinator sent'  # так в журнале агента выглядит повторный вызов
 LOG_MAX = 80
-# $ за 1M токенов: вход, выход, чтение кэша. Цены меняются — правьте здесь.
+# $ за 1M токенов: вход, выход, чтение кэша. Цены меняются — правьте здесь, сверено 2026-12-27:
+# platform.claude.com/docs/en/about-claude/pricing и developers.openai.com/api/docs/pricing
 PRICES = {
+    'claude-fable-5-2': (8.0, 40.0, 0.20),
     'claude-fable-5-1': (10.0, 50.0, 0.25),
+    'claude-fable-5': (10.0, 50.0, 1.0),
+    'claude-opus-5-6': (4.0, 20.0, 0.20),
     'claude-opus-5-5': (4.0, 20.0, 0.20),
-    'claude-sonnet-5-5': (2.0, 10.0, 0.20),
+    'claude-opus-5': (5.0, 25.0, 0.50),
+    'claude-opus-4-8': (5.0, 25.0, 0.50),
+    'claude-opus-4-7': (5.0, 25.0, 0.50),
+    'claude-opus-4-6': (5.0, 25.0, 0.50),
+    'claude-opus-4-5': (5.0, 25.0, 0.50),
+    'claude-sonnet-5-6': (2.0, 10.0, 0.10),
+    'claude-sonnet-5-5': (2.0, 10.0, 0.10),
+    'claude-sonnet-5': (2.0, 10.0, 0.20),
+    'claude-sonnet-4-6': (3.0, 15.0, 0.30),
+    'claude-sonnet-4-5': (3.0, 15.0, 0.30),
     'claude-haiku-5-5': (0.10, 0.50, 0.01),
+    'claude-haiku-4-5': (1.0, 5.0, 0.10),
+    'gpt-6.3-astra': (8.0, 40.0, 0.40),
+    'gpt-6.2-astra': (8.0, 40.0, 0.40),
+    'gpt-6.2-sol': (2.0, 10.0, 0.10),
     'gpt-6-astra': (10.0, 50.0, 1.0),
     'gpt-6.1-sol': (2.0, 10.0, 0.10),
     'gpt-6.1-terra': (1.0, 5.0, 0.05),
     'gpt-6-sol': (2.0, 10.0, 0.20),
     'gpt-6-luna': (0.10, 0.50, 0.01),
-    'gpt-5.6-sol': (4.0, 20.0, 0.40),
+    'gpt-5.6-sol': (5.0, 30.0, 0.50),
     'gpt-5.6-terra': (2.0, 12.0, 0.20),
     'gpt-5.6-luna': (0.20, 1.20, 0.02),
     'gpt-5.5': (5.0, 30.0, 0.50),
     'gpt-5.4': (2.5, 15.0, 0.25),
+    'gpt-5.4-mini': (0.75, 4.5, 0.075),
+    'gpt-5.4-nano': (0.20, 1.25, 0.02),
     'gpt-5.3-codex': (1.75, 14.0, 0.175),
     'gpt-5.2': (1.75, 14.0, 0.175),
     'gpt-5.1': (1.25, 10.0, 0.125),
     'gpt-5': (1.25, 10.0, 0.125),
 }
+# Длинный запрос дороже целиком: (больше скольких токенов на входе вместе с кэшем, во сколько раз вход и кэш, во сколько выход)
+LONG = {'claude-haiku-5-5': (100_000, 5, 5)}
+LONG.update(dict.fromkeys(('gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna',
+                           'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4'), (272_000, 2, 1.5)))
+FAST = {'gpt-5.5': 2.5}  # во сколько раз дороже быстрый режим; у остальных вдвое
+ULTRAFAST = 6  # сверхбыстрый режим GPT; акцию на GPT-6.2 до марта 2027 (втрое) не учитываем
+TIERS = {'fast': 'fast', 'priority': 'fast', 'ultrafast': 'ultrafast'}  # service_tier Codex → режим; priority — прежнее имя fast
 LOCK = threading.Lock()  # журналы дочитываются по одному
 LINKED_RE = re.compile(r'(\S+) = (local_[0-9a-f-]+) \(')
 BACKGROUND_RE = re.compile(r'^Background \(from the session that started this one\)', re.M)
@@ -174,25 +200,38 @@ def cache_writes(usage):
     return cc.get('ephemeral_5m_input_tokens', 0), cc.get('ephemeral_1h_input_tokens', 0)
 
 
-def cost_parts(model, usage):
-    """Стоимость ответа по статьям: вход, выход, чтение кэша, запись в кэш."""
+def priced(model):
+    """Имя модели в прайсе: без метки codex: из сводки и без даты выпуска, её пишут у старых моделей Claude."""
+    return re.sub(r'^codex:|-20\d{6}$', '', model or '')
+
+
+def cost_parts(model, usage, single=True):
+    """Стоимость ответа по статьям: вход, выход, чтение кэша, запись в кэш.
+    single=False — в usage сумма многих ответов: длинным запросом она не считается."""
+    model = priced(model)
     if model not in PRICES:
         return [0.0, 0.0, 0.0, 0.0]
     p_in, p_out, p_read = PRICES[model]
     w5m, w1h = cache_writes(usage)
-    k = (2 if usage.get('speed') == 'fast' else 1) / 1e6
-    return [usage.get('input_tokens', 0) * p_in * k, usage.get('output_tokens', 0) * p_out * k,
-            usage.get('cache_read_input_tokens', 0) * p_read * k, (w5m * 1.25 + w1h * 2) * p_in * k]
+    fresh, read = usage.get('input_tokens', 0), usage.get('cache_read_input_tokens', 0)
+    k_in = k_out = {'fast': FAST.get(model, 2), 'ultrafast': ULTRAFAST}.get(usage.get('speed'), 1) / 1e6
+    limit, more_in, more_out = LONG.get(model, (0, 1, 1))
+    if single and limit and fresh + read + w5m + w1h > limit:
+        k_in, k_out = k_in * more_in, k_out * more_out
+    return [fresh * p_in * k_in, usage.get('output_tokens', 0) * p_out * k_out, read * p_read * k_in, (w5m * 1.25 + w1h * 2) * p_in * k_in]
 
 
 def provider_of(model):
     """Чей ответ: Claude Code или Codex — по имени модели."""
-    return 'codex' if str(model).startswith(('gpt-', 'codex-')) else 'claude'
+    return 'codex' if re.match(r'gpt-|codex[-:]|o\d', str(model)) else 'claude'
 
 
 def message_cost(model, usage):
     """Стоимость одного ответа модели, формула reel.py cost."""
     return sum(cost_parts(model, usage))
+
+
+TOKEN_PARTS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
 
 
 def token_parts(usage):
@@ -213,11 +252,17 @@ def day_of(at_ms):
 def codex_usage(meter, d):
     """Запись журнала Codex → токены ответа в виде Anthropic: вход без кэша, кэш отдельно.
     С сентября 2026 ответы пишутся по одному (token_usage_record); в старых журналах есть
-    только нарастающий итог token_count. Состояние между записями лежит в meter."""
+    только нарастающий итог token_count. Состояние между записями лежит в meter;
+    legacy в нём — правила сводки версии 2, по ним пересчёт узнаёт прежний вклад журнала."""
     kind, p = d.get('type'), d.get('payload') or {}
     if kind == 'session_meta':
         if codex_origin(p)[1] == 'guardian':
             meter.setdefault('model', 'codex-auto-review')  # после сжатия тред начинается без turn_context
+            if not meter.get('legacy'):
+                meter.setdefault('inherited', True)  # token_count до первой задачи повторяет итог прежнего треда ревью
+        return None
+    if kind == 'event_msg' and p.get('type') == 'task_started':
+        meter['inherited'] = False
         return None
     if kind == 'turn_context':
         meter['model'] = p.get('model') or meter.get('model')
@@ -229,14 +274,17 @@ def codex_usage(meter, d):
         return None
     if kind == 'token_usage_record':
         meter['records'] = True
+        if isinstance(p.get('model'), str) and not meter.get('legacy'):
+            meter['model'] = p['model']  # в старых записях модели нет
         u = p.get('usage') or {}
     elif kind == 'event_msg' and p.get('type') == 'token_count':
         total = (p.get('info') or {}).get('total_token_usage')
         if not total:
             return None
         prev, meter['prev'] = meter.get('prev') or {}, total
+        inherited, meter['inherited'] = meter.get('inherited'), False
         # итог падает после отката треда: это не новая трата
-        if meter.get('records') or total.get('total_tokens', 0) < prev.get('total_tokens', 0):
+        if meter.get('records') or inherited or total.get('total_tokens', 0) < prev.get('total_tokens', 0):
             return None
         u = {k: v - prev.get(k, 0) for k, v in total.items()}
     else:
@@ -246,8 +294,8 @@ def codex_usage(meter, d):
              'cache_read_input_tokens': cached, 'cache_creation_input_tokens': written}
     if not any(usage.values()):
         return None
-    if meter.get('tier') == 'fast':
-        usage['speed'] = 'fast'
+    if meter.get('tier') in TIERS:
+        usage['speed'] = TIERS[meter['tier']]
     return usage
 
 
@@ -1577,7 +1625,8 @@ def tidy(folder, roster, raw, old=None, files=None, mode='full', lead=None):
 HEAT_DAYS = 35  # сколько дней отдавать почасово, для карты «когда тратим»
 ROLLOUT = re.compile(r'rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-(.+)\.jsonl(\.zst)?$')
 # дешёвый отсев: json разбираем только у строк, важных для подсчёта
-CODEX_WORDS = (b'"token_usage_record"', b'"token_count"', b'"turn_context"', b'"session_meta"', b'"thread_settings_applied"')
+CODEX_WORDS = (b'"token_usage_record"', b'"token_count"', b'"turn_context"', b'"session_meta"', b'"thread_settings_applied"',
+               b'"task_started"')
 
 
 def find_zstd():
@@ -1587,8 +1636,13 @@ def find_zstd():
     return None
 
 
-def journal_lines(path, offset):
-    """Целые строки журнала после байта offset: (строка, байт за ней). Сжатый читает zstd."""
+def codex_archive(root):
+    return os.path.join(os.path.dirname(root), 'archived_sessions')
+
+
+def journal_lines(path, offset, until=None):
+    """Целые строки журнала после байта offset и до until: (строка, байт за ней). Сжатый читает zstd.
+    Повреждённый архив отдаёт, что смог, и кончается OSError."""
     proc = None
     if path.endswith('.zst'):
         proc = subprocess.Popen([find_zstd(), '-dc', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -1599,13 +1653,17 @@ def journal_lines(path, offset):
     with f:
         for raw in f:
             pos += len(raw)
+            if until is not None and pos > until:
+                if proc:
+                    continue  # до конца архива: цел ли он, zstd скажет только там
+                break
             if pos <= offset:
                 continue
             if not raw.endswith(b'\n'):
                 break  # строка ещё дописывается
             yield raw, pos
-    if proc:
-        proc.wait()
+    if proc and proc.wait():
+        raise OSError('zstd: %s' % path)
 
 
 def blank_day(day):
@@ -1613,36 +1671,128 @@ def blank_day(day):
             'tokParts': [0, 0, 0, 0], 'tokModels': {}, 'tokProjects': {}, 'sessions': 0, 'started': 0}
 
 
+def cells_of(hours):
+    return [((hour, project, model), cell) for hour, projects in hours.items() for project, models in projects.items() for model, cell in models.items()]
+
+
+def put(hours, more):
+    """Прибавляет ячейки сводки more к hours."""
+    for (hour, project, model), cell in cells_of(more):
+        mine = hours.setdefault(hour, {}).setdefault(project, {}).setdefault(model, [0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0])
+        for i, n in enumerate(cell):
+            mine[i] += n
+
+
 class Ledger:
     """Сводка трат по часам, моделям и папкам. Лежит на диске: Claude Code
-    чистит журналы через месяц, а история трат остаётся."""
+    чистит журналы через месяц, а история трат остаётся.
+    У каждой версии формата свой файл: старая версия сервера не испортит новую сводку, и наоборот."""
     IDS = 64  # ответ модели пишется кусками подряд — помним последние id файла
-    VERSION = 2  # 2: токены по статьям в ячейке
+    VERSION = 3  # 2: токены по статьям в ячейке; 3: у ревью Codex нет итога прежнего треда
 
-    def __init__(self, path):
-        self.path = path
-        self.files = {}  # журнал → {offset, ids, days, main}
+    def __init__(self, path=None):
+        self.files = {}  # журнал → {offset, ids, days, main}; redo — версия правил, по которым он посчитан, если его надо пересчитать
         # 'ГГГГ-ММ-ДДTЧЧ' → {папка: {модель: [$ вход, выход, чтение кэша, запись в кэш, токены, те же статьи в токенах]}}
         self.hours = {}
+        self.past = {}  # то же по прежним ценам и правилам: журналы, которых уже нет или которые ещё не пересчитаны
         self.rate = {}  # последние лимиты подписки Codex: at, plan, windows
         self.dirty = False
         self.saved_at = 0
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            files, hours = data['files'], data['hours']
-        except (OSError, ValueError, KeyError, TypeError):
+        self.tried = set()  # (журнал, размер), которые не дочитались: до перезапуска не повторяем
+        self.failed = 0  # записи, которые не разобрались
+        self.path = path
+        if not path:
             return
-        # старая сводка без токенов по статьям: пока журналы на месте, читаем их заново,
-        # иначе оставляем как есть — у той истории будет только общее число токенов
-        if data.get('v') != self.VERSION and all(os.path.exists(f) for f in files):
+        name, ext = os.path.splitext(path)
+        self.path = '%s.v%d%s' % (name, self.VERSION, ext)
+        for old in (self.path, path):
+            try:
+                with open(old) as f:
+                    data = json.load(f)
+                self.load(data)
+                return
+            except FileNotFoundError:
+                continue  # остальные ошибки чтения — наружу: иначе save затёр бы целую сводку
+            except (ValueError, KeyError, TypeError, AttributeError):
+                self.files, self.hours, self.past, self.rate = {}, {}, {}, {}
+                if old == self.path:
+                    shutil.copyfile(old, old + '.broken')
+
+    def load(self, data):
+        self.files, self.hours, self.past, self.rate = data['files'], data['hours'], data.get('past') or {}, data.get('limits') or {}
+        v, late = data.get('v', 1), False
+        for rec in self.files.values():
+            for key, blank in (('ids', []), ('days', []), ('main', True)):
+                rec.setdefault(key, blank)
+            rec['offset'] + 0, rec['ids'] + [], rec['days'] + []  # испорченная запись видна сразу, а не при каждом обходе
+        for (_, _, model), cell in cells_of(self.hours) + cells_of(self.past):
+            cell.extend([0] * (9 - len(cell)))
+            sum(cell)
+            if priced(model) in PRICES and any(cell[5:]) and not any(cell[:4]):
+                # модель попала в прайс позже, чем в журналы: пока цена по сумме токенов, точную даст журнал
+                cell[:4] = cost_parts(model, dict(zip(TOKEN_PARTS, cell[5:])), single=False)
+                late = True
+        if v != self.VERSION or late:
             self.dirty = True
-            return
-        for projects in hours.values():
-            for models in projects.values():
-                for cell in models.values():
-                    cell.extend([0] * (9 - len(cell)))
-        self.files, self.hours, self.rate = files, hours, data.get('limits') or {}
+            put(self.past, self.hours)
+            self.hours = {}
+            for rec in self.files.values():
+                rec.setdefault('redo', v)
+
+    def redo(self, key, path, rec, size):
+        """Журнал посчитан по прежним правилам или до цены: считаем его заново до того же места, прежний вклад убираем из past, новый кладём в hours.
+        Не прочитался — попробуем после перезапуска. Прочитался, но прежнего места в нём уже нет, записи не разобрались
+        или прежний вклад не нашёлся в past целиком — история остаётся какой была.
+        Ответ — можно ли читать журнал дальше."""
+        if (path, size) in self.tried:
+            return False
+        try:
+            now = self.replay(key, path, rec)
+            was = self.replay(key, path, rec, legacy=True) if rec['redo'] < 3 and rec.get('provider') == 'codex' else now
+        except OSError:
+            self.tried.add((path, size))
+            return False
+        if now and was and now.failed <= was.failed and all(self.holds(*item) for item in cells_of(was.hours)):
+            for where, cell in cells_of(was.hours):
+                self.take_out(where, cell)
+            put(self.hours, now.hours)
+            if 'meter' in rec:
+                rec['meter'] = now.files[key]['meter']
+        del rec['redo']
+        self.dirty = True
+        return True
+
+    def replay(self, key, path, rec, legacy=False):
+        """Вклад одного журнала до уже прочитанного места. Не дочитался до него — None."""
+        part = Ledger()
+        if rec.get('provider') == 'codex':
+            part.feed_codex(key, path, rec['offset'], {'legacy': True} if legacy else {})
+        else:
+            part.feed(path, rec['main'], rec['offset'])
+        if part.tried:
+            raise OSError(path)
+        return part if part.files[key]['offset'] == rec['offset'] else None
+
+    def holds(self, where, part):
+        hour, project, model = where
+        cell = self.past.get(hour, {}).get(project, {}).get(model)
+        return bool(cell) and cell[4] >= part[4] and (not any(cell[5:]) or all(a >= b for a, b in zip(cell[5:], part[5:])))
+
+    def take_out(self, where, part):
+        """Вычитает вклад журнала. Деньги уходят вместе со своими токенами: по каким ценам их считали, уже не узнать."""
+        hour, project, model = where
+        cell = self.past[hour][project][model]
+        split = any(cell[5:])  # в самой старой истории токены по статьям не разложены
+        for i in range(4):
+            whole, gone = (cell[5 + i], part[5 + i]) if split else (cell[4], part[4])
+            cell[i] *= 1 - gone / whole if whole else 1
+        cell[4:] = [max(0, a - b) for a, b in zip(cell[4:], part[4:])]
+        if not cell[4]:
+            del self.past[hour][project][model]
+            if not self.past[hour][project]:
+                del self.past[hour][project]
+            if not self.past[hour]:
+                del self.past[hour]
 
     def scan(self, root=None, codex=None):
         if root is None:
@@ -1662,32 +1812,42 @@ class Ledger:
 
     def scan_codex(self, root):
         """Журналы Codex остывают в .jsonl.zst и оживают обратно, поэтому ключ — имя без .zst."""
-        journals = {}
-        for folder, _, names in os.walk(root):
+        journals, archive = {}, codex_archive(root)
+        for folder, _, names in [*os.walk(root), *os.walk(archive)]:
             for name in names:
                 if ROLLOUT.match(name):
-                    key = os.path.join(folder, name[:-4] if name.endswith('.zst') else name)
+                    # в архиве папок по дням нет: ключ тот же, что был до переезда, иначе тред посчитался бы дважды
+                    home = os.path.join(root, *name[8:18].split('-')) if folder == archive else folder
+                    key = os.path.join(home, name[:-4] if name.endswith('.zst') else name)
                     if key not in journals or not name.endswith('.zst'):
                         journals[key] = os.path.join(folder, name)
         for key, path in journals.items():
             self.feed_codex(key, path)
 
-    def feed_codex(self, key, path):
-        rec = self.files.setdefault(key, {'offset': 0, 'ids': [], 'days': [], 'main': True, 'provider': 'codex', 'meter': {}, 'cwd': ''})
+    def feed_codex(self, key, path, until=None, meter=None):
+        rec = self.files.setdefault(key, {'offset': 0, 'ids': [], 'days': [], 'main': True, 'provider': 'codex', 'meter': meter or {}, 'cwd': ''})
         packed = path.endswith('.zst')
         try:
             size = os.path.getsize(path)
         except OSError:
+            self.tried.add((path, 0))
             return
-        if (rec.get('packed') if packed else rec['offset']) == size or (packed and not find_zstd()):
+        if packed and (not find_zstd() or (path, size) in self.tried) or 'redo' in rec and not self.redo(key, path, rec, size):
             return
-        for raw, end in journal_lines(path, rec['offset']):
-            if any(word in raw for word in CODEX_WORDS):
-                self.safely(self.take_codex, rec, raw)
-            rec['offset'] = end
+        if (rec.get('packed') if packed else rec['offset']) == size:
+            return
+        self.dirty = True
+        try:
+            lines = ((raw if any(word in raw for word in CODEX_WORDS) else None, end) for raw, end in journal_lines(path, rec['offset'], until))
+            for raw, end in list(lines) if packed else lines:  # повреждённый архив не считаем и наполовину
+                if raw:
+                    self.safely(self.take_codex, rec, raw)
+                rec['offset'] = end
+        except OSError:
+            self.tried.add((path, size))
+            return
         if packed:
             rec['packed'] = size
-        self.dirty = True
 
     def take_codex(self, rec, raw):
         try:
@@ -1715,30 +1875,31 @@ class Ledger:
         if windows:
             self.rate = {'at': ts, 'plan': limits.get('plan_type'), 'windows': windows}
 
-    def feed(self, path, main):
+    def feed(self, path, main, until=None):
         rec = self.files.setdefault(path, {'offset': 0, 'ids': [], 'days': [], 'main': main})
         try:
             size = os.path.getsize(path)
         except OSError:
+            self.tried.add((path, 0))
             return
         if size < rec['offset']:
             rec['offset'] = size  # журнал укоротили: прочитанное уже в сводке, с начала — удвоили бы траты
-        if size == rec['offset']:
+        if 'redo' in rec and not self.redo(path, path, rec, size) or size == rec['offset']:
             return
         try:
-            for raw, rec['offset'] in journal_lines(path, rec['offset']):
+            for raw, rec['offset'] in journal_lines(path, rec['offset'], until):
                 if b'"usage"' in raw:  # дешёвый отсев: json разбираем только у ответов модели
                     self.safely(self.take, rec, raw)
                 self.dirty = True
         except OSError:
-            pass  # журнал удалили между проверкой и чтением
+            self.tried.add((path, size))  # закрыт или удалён между проверкой и чтением
 
     def safely(self, take, rec, raw):
         """Чужая запись теряется одна, а не вместе со всей статистикой."""
         try:
             take(rec, raw)
         except Exception:
-            pass
+            self.failed += 1
 
     def take(self, rec, raw):
         try:
@@ -1765,9 +1926,9 @@ class Ledger:
             return
         hour = time.strftime('%Y-%m-%dT%H', time.localtime(at / 1000))
         project = folder_name(home_of(cwd)) or '?'
-        cell = self.hours.setdefault(hour, {}).setdefault(project, {}).setdefault(model, [0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0])
-        for i, n in enumerate(parts + [tokens] + toks):
-            cell[i] += n
+        if rec.get('provider') == 'codex' and provider_of(model) != 'codex' and not rec['meter'].get('legacy'):
+            model = 'codex:' + model  # по имени чужую модель не узнать
+        put(self.hours, {hour: {project: {model: parts + [tokens] + toks}}})
         if rec['main'] and hour[:10] not in rec['days']:
             rec['days'].append(hour[:10])
 
@@ -1777,7 +1938,7 @@ class Ledger:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + '.tmp'
         with open(tmp, 'w') as f:
-            json.dump({'v': self.VERSION, 'files': self.files, 'hours': self.hours, 'limits': self.rate}, f, separators=(',', ':'))
+            json.dump({'v': self.VERSION, 'files': self.files, 'hours': self.hours, 'past': self.past, 'limits': self.rate}, f, separators=(',', ':'))
         os.replace(tmp, self.path)
         self.dirty, self.saved_at = False, time.time()
 
@@ -1790,11 +1951,14 @@ class Ledger:
         since_24 = time.strftime('%Y-%m-%dT%H', time.localtime(now - 23 * 3600))
         heat_from = day_of((now - HEAT_DAYS * 86400) * 1000)
         days, hours, last24, first, split = {}, [], 0.0, {}, {}
-        for hour, projects in sorted(self.hours.items()):
+        whole = {}
+        put(whole, self.hours)
+        put(whole, self.past)
+        for hour, projects in sorted(whole.items()):
             spent = 0.0
             for project, models in projects.items():
                 for model, cell in models.items():
-                    who = provider_of(model)
+                    who, model = provider_of(model), re.sub('^codex:', '', model)
                     first.setdefault(who, hour[:10])
                     share = split.setdefault(hour[:10], {})
                     share[who] = share.get(who, 0.0) + sum(cell[:4])
