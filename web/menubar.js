@@ -242,6 +242,15 @@ function historyNote() {
     const parts = [first.claude && `Claude Code с ${short(first.claude)}`, first.codex && `Codex с ${short(first.codex)}`].filter(Boolean);
     return `<p class="note">История: ${parts.join(', ')}. Сервер копит её в своей папке, поэтому она переживает чистку журналов. Суммы посчитаны по ценам API, по подписке счёт другой. Обычные чаты claude.ai и ChatGPT сюда не входят.</p>`;
 }
+// a model missing from PRICES adds nothing to the sums: say so instead of a quiet $0
+function unpricedNote(days) {
+    const lost = (stats?.unpriced ?? [])
+        .map(m => [m, days.reduce((a, d) => a + (d.tokModels[m] ?? 0), 0)]).filter(([, n]) => n > 0)
+        .map(([m, n]) => `<b>${esc(modelName(m))}</b> ${tokens(n)} ток.`);
+    const tiers = (stats?.tiers ?? []).map(t => `<b>${esc(t)}</b>`);
+    return (lost.length ? `<p class="note">Нет цены, в суммы не входит: ${lost.join(', ')}</p>` : '')
+        + (tiers.length ? `<p class="note">Незнакомый режим скорости, посчитан по обычной цене: ${tiers.join(', ')}</p>` : '');
+}
 function until(seconds) {
     const h = (seconds * 1000 - Date.now()) / 3600e3;
     return h >= 24 ? `${Math.round(h / 24)} дн` : h >= 1 ? `${Math.round(h)} ч` : `${Math.max(1, Math.round(h * 60))} мин`;
@@ -430,7 +439,7 @@ function renderStats() {
     }
     html += '<section><h3>МОДЕЛИ</h3>';
     html += barList(MODELS.filter(f => fams.has(f)).map(f => familyRow(f, fams.get(f))), total);
-    html += '</section>';
+    html += unpricedNote(days) + '</section>';
     const parts = [0, 1, 2, 3].map(i => days.reduce((a, d) => a + (d.parts[i] ?? 0), 0));
     const partNames = ['Вход', 'Ответы модели', 'Чтение кэша', 'Запись в кэш'];
     const partTips = ['новый текст в контексте', 'то, что пишет модель', 'повторное чтение контекста — растёт с длиной сессии', 'кэширование контекста на 5 мин или час'];
