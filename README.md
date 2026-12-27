@@ -377,7 +377,7 @@ scripts/demo/       вымышленные журналы и съёмка кар
 tests/              тесты сервера (unittest) и списка (node:test)
 examples/           пример файла офиса
 docs/screenshots/   картинки для README, сняты на вымышленных данных
-.github/workflows/  релиз по тегу
+.github/workflows/  релиз по тегу, тесты на каждый PR
 VERSION             текущая версия
 CHANGELOG.md        что менялось от версии к версии
 ```
