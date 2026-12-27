@@ -280,6 +280,7 @@ python3 server.py [флаги]
 | `scripts/install-launchd.sh [порт]` | Собрать приложение, поставить в автозапуск |
 | `scripts/uninstall-launchd.sh` | Убрать автозапуск и приложение |
 | `scripts/build-menubar.sh [порт]` | Только собрать `build/AgentOffice.app` |
+| `python3 scripts/check_prices.py` | Сверить цены моделей в `server.py` с официальными страницами Anthropic и OpenAI: новые модели, другие цены. Для новой модели печатает строки, которые надо дописать |
 | `scripts/demo/shoot.sh [hero styles codex epic menubar gif]` | Переснять картинки README на вымышленных данных, среди них эпик orchestrating-epics (`scripts/demo/epic.py`). Нужны Google Chrome, Node 22+, ffmpeg |
 
 ### Разработка
@@ -289,7 +290,7 @@ python3 server.py [флаги]
 | `npm install` | Поставить TypeScript, нужен только для сборки |
 | `npm run build` | Собрать `src/*.ts` в `web/*.js` |
 | `npm run check` | Проверить типы |
-| `npm test` | Тесты сервера и логики списка (`src/list.ts` проверяется на node 22.6+, без него эти тесты пропускаются) |
+| `npm test` | Тесты сервера, сверки цен и логики списка (`src/list.ts` проверяется на node 22.6+, без него эти тесты пропускаются) |
 
 ## HTTP API
 
@@ -344,7 +345,7 @@ claude -p "привет"
 
 **Суммы не сходятся со счётом.** Они посчитаны по ценам API, по подписке счёт другой. Цена у модели одна на всю историю: акции и прежние цены не учтены.
 
-**Новая модель стоит $0.** Её ещё нет в `PRICES`: допишите цену в `server.py` и перезапустите сервер, прошлые дни пересчитаются сами.
+**Новая модель стоит $0.** Её ещё нет в `PRICES`: допишите цену в `server.py` и перезапустите сервер, прошлые дни пересчитаются сами. Готовые строки печатает `python3 scripts/check_prices.py`. Раз в неделю его запускает GitHub и заводит issue, если цены разошлись.
 
 **Данные Claude Code лежат не в `~/.claude`.** Задайте `CLAUDE_CONFIG_DIR`, для Codex `CODEX_HOME`.
 
@@ -372,12 +373,12 @@ src/shot.ts         названия скриншотов и PNG
 src/list.ts         список сессий: проекты, свёрнутое и закреплённое
 src/menubar.ts      исходник окошка, графики на SVG
 menubar/            приложение для строки меню (Swift, один файл)
-scripts/            сборка приложения, автозапуск
+scripts/            сборка приложения, автозапуск, сверка цен
 scripts/demo/       вымышленные журналы и съёмка картинок для README
-tests/              тесты сервера (unittest) и списка (node:test)
+tests/              тесты сервера и сверки цен (unittest), списка (node:test)
 examples/           пример файла офиса
 docs/screenshots/   картинки для README, сняты на вымышленных данных
-.github/workflows/  релиз по тегу, тесты на каждый PR
+.github/workflows/  релиз по тегу, тесты на каждый PR, еженедельная сверка цен
 VERSION             текущая версия
 CHANGELOG.md        что менялось от версии к версии
 ```

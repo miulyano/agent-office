@@ -54,7 +54,7 @@ INTERRUPTED = '[Request interrupted'
 NOT_WORK = (INTERRUPTED, '<command-name>', '<command-message>', '<local-command-')  # за такими записями работы нет: для часов это не запрос
 CALLED_AGAIN = 'The coordinator sent'  # так в журнале агента выглядит повторный вызов
 LOG_MAX = 80
-# $ за 1M токенов: вход, выход, чтение кэша. Цены меняются — правьте здесь, сверено 2026-12-27:
+# $ за 1M токенов: вход, выход, чтение кэша. Цены меняются — правьте здесь, сверяет scripts/check_prices.py:
 # platform.claude.com/docs/en/about-claude/pricing и developers.openai.com/api/docs/pricing
 PRICES = {
     'claude-fable-5-2': (8.0, 40.0, 0.20),
