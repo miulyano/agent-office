@@ -1418,6 +1418,21 @@ class LedgerCodexTest(unittest.TestCase):
             self.assertEqual(ledger.report()['days'][-1]['tokModels'], {model: 2200})
         self.assertGreater(ledger.report(provider='codex')['days'][-1]['usd'], 0)
 
+    def test_report_names_models_without_a_price_and_unknown_tiers(self):
+        self.write(meta() + context('gpt-99-sun', ts=self.at) + event('thread_settings_applied', ts=self.at, thread_settings={'service_tier': 'hyperfast'})
+                   + usage_record(ts=self.at))
+        self.write(context('codex-auto-review', ts=self.at) + usage_record(ts=self.at), path=self.path.replace(THREAD, 'review'))
+        self.write(context(ts=self.at) + event('thread_settings_applied', ts=self.at, thread_settings={'service_tier': 'default'})
+                   + usage_record(ts=self.at), path=self.path.replace(THREAD, 'priced'))
+        self.write(assistant('m1', ts=self.at, model='claude-nova-99'), path=os.path.join(self.claude, '-work-app', 'sid1.jsonl'))
+        self.upgraded()
+        ledger = self.scan()
+        self.assertEqual({who: ledger.report(provider=who)['unpriced'] for who in (None, 'codex', 'claude')},
+                         {None: ['claude-nova-99', 'gpt-99-sun'], 'codex': ['gpt-99-sun'], 'claude': ['claude-nova-99']})  # у авторевью цены нет и не будет
+        self.assertEqual({who: ledger.report(provider=who)['tiers'] for who in (None, 'codex', 'claude')}, {None: ['hyperfast'], 'codex': ['hyperfast'], 'claude': []})
+        with mock.patch.dict(server.PRICES, {'gpt-99-sun': (1.0, 1.0, 1.0), 'claude-nova-99': (1.0, 1.0, 1.0)}):
+            self.assertEqual(self.scan(server.Ledger(self.cache)).report()['unpriced'], [])
+
     def test_upgrade_survives_a_damaged_archive(self):
         usd, packed = self.long_session(), self.path + '.zst'
         with open(packed, 'rb') as f:

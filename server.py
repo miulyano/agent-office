@@ -100,6 +100,7 @@ LONG.update(dict.fromkeys(('gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt
                            'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4'), (272_000, 2, 1.5)))
 FAST = {'gpt-5.5': 2.5}  # во сколько раз дороже быстрый режим; у остальных вдвое
 ULTRAFAST = 6  # сверхбыстрый режим GPT; акцию на GPT-6.2 до марта 2027 (втрое) не учитываем
+UNPRICED = {'codex-auto-review'}  # цены нет и на странице OpenAI: напоминать о ней незачем
 TIERS = {'fast': 'fast', 'priority': 'fast', 'ultrafast': 'ultrafast'}  # service_tier Codex → режим; priority — прежнее имя fast
 LOCK = threading.Lock()  # журналы дочитываются по одному
 LINKED_RE = re.compile(r'(\S+) = (local_[0-9a-f-]+) \(')
@@ -1950,7 +1951,7 @@ class Ledger:
         now = now or time.time()
         since_24 = time.strftime('%Y-%m-%dT%H', time.localtime(now - 23 * 3600))
         heat_from = day_of((now - HEAT_DAYS * 86400) * 1000)
-        days, hours, last24, first, split = {}, [], 0.0, {}, {}
+        days, hours, last24, first, split, unpriced, tiers = {}, [], 0.0, {}, {}, set(), set()
         whole = {}
         put(whole, self.hours)
         put(whole, self.past)
@@ -1964,6 +1965,8 @@ class Ledger:
                     share[who] = share.get(who, 0.0) + sum(cell[:4])
                     if provider and who != provider:
                         continue
+                    if cell[4] and priced(model) not in PRICES and model not in UNPRICED:
+                        unpriced.add(model)
                     row = days.setdefault(hour[:10], blank_day(hour[:10]))
                     usd = sum(cell[:4])
                     spent += usd
@@ -1983,6 +1986,9 @@ class Ledger:
         for rec in self.files.values():
             if provider and rec.get('provider', 'claude') != provider:
                 continue
+            tier = (rec.get('meter') or {}).get('tier')
+            if tier and tier != 'default' and tier not in TIERS:
+                tiers.add(str(tier))
             for day in rec['days'] if rec['main'] else []:
                 days.setdefault(day, blank_day(day))['sessions'] += 1
             if rec['main'] and rec['days']:
@@ -1999,7 +2005,7 @@ class Ledger:
             for k in ('models', 'projects'):
                 row[k] = {name: round(usd, 4) for name, usd in row[k].items()}
         return {'since': out[0]['day'] if out else '', 'last24': round(last24, 4), 'days': out, 'hours': hours,
-                'first': first, 'limits': self.rate,
+                'first': first, 'limits': self.rate, 'unpriced': sorted(unpriced), 'tiers': sorted(tiers),
                 'split': {day: {who: round(usd, 4) for who, usd in share.items()} for day, share in split.items()}}
 
 
