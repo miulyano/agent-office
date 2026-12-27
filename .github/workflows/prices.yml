@@ -1,0 +1,42 @@
+name: Model prices
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # по понедельникам
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # код 2 (нет сети, другая разметка страницы) роняет запуск, issue при этом не создаётся
+      - name: Compare prices with the official pages
+        id: check
+        run: |
+          code=0
+          python3 scripts/check_prices.py > report.md || code=$?
+          cat report.md
+          [ "$code" -le 1 ] || exit "$code"
+          echo "changed=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the issue
+        if: steps.check.outputs.changed == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Цены моделей разошлись с официальными
+        run: |
+          number=$(gh issue list --app github-actions --state open --limit 100 --json number,title \
+            --jq "map(select(.title == env.TITLE)) | first | .number // empty")
+          if [ -z "$number" ]; then
+            gh issue create --title "$TITLE" --body-file report.md
+          elif [ "$(gh issue view "$number" --json body --jq .body)" != "$(cat report.md)" ]; then
+            gh issue edit "$number" --body-file report.md
+            gh issue comment "$number" --body "Список изменился, описание обновлено."
+          fi
